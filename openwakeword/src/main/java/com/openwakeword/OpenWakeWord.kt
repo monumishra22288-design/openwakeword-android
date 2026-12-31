@@ -1,3 +1,4 @@
+
 package com.openwakeword
 
 import android.Manifest
@@ -15,25 +16,6 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import java.nio.FloatBuffer
 
-/**
- * Kotlin/Android port of [openWakeWord](https://github.com/dscripka/openWakeWord).
- *
- * Runs the full 3-stage ONNX pipeline (mel spectrogram → speech embedding → wake word
- * classifier) on-device using ONNX Runtime. No network or API key required.
- *
- * Usage:
- * ```
- * val detector = OpenWakeWord.Builder(context)
- *     .setModel(OpenWakeWord.BuiltInModel.HEY_JARVIS)
- *     .setThreshold(0.5f)
- *     .build()
- *
- * detector.start { score -> Log.d("WW", "Detected! score=$score") }
- * // ...later...
- * detector.stop()
- * detector.release()
- * ```
- */
 class OpenWakeWord private constructor(
     private val context: Context,
     private val wakeWordModelSource: ModelSource,
@@ -41,71 +23,52 @@ class OpenWakeWord private constructor(
     private val debounceMs: Long,
 ) {
 
-    /** Pre-trained wake word models bundled with the library. */
-    enum class BuiltInModel(internal val assetPath: String, val displayName: String) {
+    enum class BuiltInModel(
+        internal val assetPath: String,
+        val displayName: String
+    ) {
         HEY_JARVIS("openwakeword/hey_jarvis_v0.1.onnx", "Hey Jarvis"),
         ALEXA("openwakeword/alexa_v0.1.onnx", "Alexa"),
         HEY_MYCROFT("openwakeword/hey_mycroft_v0.1.onnx", "Hey Mycroft"),
     }
 
-    /** Callback delivered on the main thread when the wake word is detected. */
     fun interface OnDetectionListener {
         fun onDetected(score: Float)
     }
 
-    // ------------------------------------------------------------------
-    // Builder
-    // ------------------------------------------------------------------
-
     class Builder(private val context: Context) {
-        private var modelSource: ModelSource = ModelSource.BuiltIn(BuiltInModel.HEY_JARVIS)
+        private var modelSource: ModelSource =
+            ModelSource.BuiltIn(BuiltInModel.HEY_JARVIS)
         private var threshold = 0.5f
         private var debounceMs = 2000L
 
-        /** Use one of the bundled pre-trained models. */
         fun setModel(model: BuiltInModel) = apply {
             modelSource = ModelSource.BuiltIn(model)
         }
 
-        /** Use a custom ONNX model from the app's assets folder. */
         fun setModelAsset(assetPath: String) = apply {
             modelSource = ModelSource.Asset(assetPath)
         }
 
-        /** Use a custom ONNX model loaded as raw bytes. */
         fun setModelBytes(bytes: ByteArray) = apply {
             modelSource = ModelSource.Raw(bytes)
         }
 
-        /**
-         * Detection threshold (0.0 – 1.0).
-         * Lower = more sensitive (more false positives).
-         * Higher = stricter (may miss quiet speech).
-         * Default: 0.5
-         */
         fun setThreshold(threshold: Float) = apply {
             this.threshold = threshold.coerceIn(0.01f, 0.99f)
         }
 
-        /**
-         * Minimum time between consecutive detections, in milliseconds.
-         * Default: 2000
-         */
         fun setDebounceMs(ms: Long) = apply {
-            this.debounceMs = ms.coerceAtLeast(0)
+            debounceMs = ms.coerceAtLeast(0)
         }
 
-        fun build(): OpenWakeWord = OpenWakeWord(
+        fun build() = OpenWakeWord(
             context.applicationContext,
             modelSource,
             threshold,
-            debounceMs,
+            debounceMs
         )
     }
-
-    // ------------------------------------------------------------------
-    // Internal types
-    // ------------------------------------------------------------------
 
     internal sealed class ModelSource {
         data class BuiltIn(val model: BuiltInModel) : ModelSource()
@@ -113,15 +76,11 @@ class OpenWakeWord private constructor(
         data class Raw(val bytes: ByteArray) : ModelSource()
     }
 
-    // ------------------------------------------------------------------
-    // Constants
-    // ------------------------------------------------------------------
-
     companion object {
         private const val TAG = "OpenWakeWord"
         private const val SAMPLE_RATE = 16000
-        private const val FRAME_SAMPLES = 1280 // 80 ms
-        private const val MEL_CONTEXT_SAMPLES = 480 // 160 * 3 overlap
+        private const val FRAME_SAMPLES = 1280
+        private const val MEL_CONTEXT_SAMPLES = 480
         private const val MEL_BINS = 32
         private const val MEL_WINDOW_FRAMES = 76
         private const val EMBEDDING_DIM = 96
@@ -132,10 +91,6 @@ class OpenWakeWord private constructor(
         private const val RAW_BUFFER_SECONDS = 10
     }
 
-    // ------------------------------------------------------------------
-    // State
-    // ------------------------------------------------------------------
-
     private var ortEnv: OrtEnvironment? = null
     private var melSpecSession: OrtSession? = null
     private var embeddingSession: OrtSession? = null
@@ -144,9 +99,13 @@ class OpenWakeWord private constructor(
 
     private var audioRecord: AudioRecord? = null
     private var processingThread: Thread? = null
-    @Volatile private var isRunning = false
 
+    @Volatile
+    private var isRunning = false
+
+    @Volatile
     private var listener: OnDetectionListener? = null
+
     private var lastDetectionTime = 0L
     private var predictionCount = 0
 
@@ -156,53 +115,120 @@ class OpenWakeWord private constructor(
 
     private val melBuffer = ArrayList<FloatArray>()
     private val featureBuffer = ArrayList<FloatArray>()
-
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // ------------------------------------------------------------------
-    // Public API
-    // ------------------------------------------------------------------
-
     /**
-     * Start listening for the wake word.
-     * The [listener] is called on the **main thread** each time the wake word is detected.
-     * Requires `RECORD_AUDIO` permission.
+     * Starts detection.
+     *
+     * onStatus reports startup and failure messages on the main thread.
+     * Existing calls using only the detection listener remain compatible.
      */
-    fun start(listener: OnDetectionListener) {
-        if (isRunning) return
+    @Synchronized
+    fun start(
+        listener: OnDetectionListener,
+        onStatus: ((String) -> Unit)? = null
+    ) {
+        if (isRunning) {
+            reportStatus(onStatus, "ALREADY RUNNING")
+            return
+        }
+
         this.listener = listener
         isRunning = true
 
         processingThread = Thread({
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+            android.os.Process.setThreadPriority(
+                android.os.Process.THREAD_PRIORITY_AUDIO
+            )
+
+            var finalStatus = "LISTENING STOPPED"
+
             try {
-                if (melSpecSession == null) initModels()
-                initBuffers()
-                if (!initAudioRecord()) {
-                    Log.e(TAG, "Failed to initialize AudioRecord – missing RECORD_AUDIO permission?")
-                    return@Thread
+                reportStatus(onStatus, "LOADING ONNX MODELS")
+
+                if (melSpecSession == null) {
+                    initModels()
                 }
-                audioLoop()
+
+                reportStatus(onStatus, "MODELS LOADED")
+
+                initBuffers()
+
+                reportStatus(onStatus, "INITIALIZING MICROPHONE")
+
+                if (!initAudioRecord()) {
+                    throw IllegalStateException(
+                        "AudioRecord initialization failed. Check microphone permission and availability."
+                    )
+                }
+
+                reportStatus(onStatus, "MICROPHONE INITIALIZED")
+
+                val recorder = audioRecord
+                    ?: throw IllegalStateException("AudioRecord is missing")
+
+                recorder.startRecording()
+
+                if (recorder.recordingState !=
+                    AudioRecord.RECORDSTATE_RECORDING
+                ) {
+                    throw IllegalStateException(
+                        "AudioRecord did not enter recording state"
+                    )
+                }
+
+                reportStatus(onStatus, "AUDIO RECORDING STARTED")
+                reportStatus(onStatus, "HEY JARVIS LISTENING")
+
+                audioLoop(recorder)
+
             } catch (e: Exception) {
-                Log.e(TAG, "Error in processing thread", e)
+                finalStatus =
+                    "WAKE ENGINE ERROR: ${e.message ?: e.javaClass.simpleName}"
+
+                Log.e(TAG, "Wake engine processing failed", e)
+
             } finally {
+                isRunning = false
                 releaseAudioRecord()
+
+                Log.i(TAG, finalStatus)
+                reportStatus(onStatus, finalStatus)
             }
+
         }, "OpenWakeWord")
+
         processingThread?.start()
     }
 
-    /** Stop listening. Can be restarted with [start]. */
+    private fun reportStatus(
+        callback: ((String) -> Unit)?,
+        message: String
+    ) {
+        Log.i(TAG, message)
+        mainHandler.post {
+            callback?.invoke(message)
+        }
+    }
+
+    @Synchronized
     fun stop() {
         isRunning = false
-        processingThread?.join(3000)
+
+        try {
+            processingThread?.join(3000)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+
         processingThread = null
         releaseAudioRecord()
     }
 
-    /** Release all resources. Instance cannot be reused after this. */
+    @Synchronized
     fun release() {
         stop()
+
         try {
             wakeWordSession?.close()
             embeddingSession?.close()
@@ -211,6 +237,7 @@ class OpenWakeWord private constructor(
         } catch (e: Exception) {
             Log.w(TAG, "Error releasing ONNX sessions", e)
         }
+
         wakeWordSession = null
         embeddingSession = null
         melSpecSession = null
@@ -218,22 +245,22 @@ class OpenWakeWord private constructor(
         listener = null
     }
 
-    // ------------------------------------------------------------------
-    // Model loading
-    // ------------------------------------------------------------------
-
     private fun initModels() {
         ortEnv = OrtEnvironment.getEnvironment()
+
         val opts = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(1)
             setInterOpNumThreads(1)
         }
 
         melSpecSession = ortEnv!!.createSession(
-            loadAsset("openwakeword/melspectrogram.onnx"), opts
+            loadAsset("openwakeword/melspectrogram.onnx"),
+            opts
         )
+
         embeddingSession = ortEnv!!.createSession(
-            loadAsset("openwakeword/embedding_model.onnx"), opts
+            loadAsset("openwakeword/embedding_model.onnx"),
+            opts
         )
 
         val modelBytes = when (val src = wakeWordModelSource) {
@@ -241,17 +268,15 @@ class OpenWakeWord private constructor(
             is ModelSource.Asset -> loadAsset(src.path)
             is ModelSource.Raw -> src.bytes
         }
+
         wakeWordSession = ortEnv!!.createSession(modelBytes, opts)
         wakeWordInputName = wakeWordSession!!.inputNames.first()
-        Log.d(TAG, "Models loaded. Input name: $wakeWordInputName")
+
+        Log.i(TAG, "Models loaded. Input name: $wakeWordInputName")
     }
 
     private fun loadAsset(name: String): ByteArray =
         context.assets.open(name).use { it.readBytes() }
-
-    // ------------------------------------------------------------------
-    // Buffers
-    // ------------------------------------------------------------------
 
     private fun initBuffers() {
         rawBuffer = FloatArray(SAMPLE_RATE * RAW_BUFFER_SECONDS)
@@ -259,27 +284,39 @@ class OpenWakeWord private constructor(
         rawTotalWritten = 0L
 
         melBuffer.clear()
-        repeat(MEL_WINDOW_FRAMES) { melBuffer.add(FloatArray(MEL_BINS) { 1.0f }) }
+        repeat(MEL_WINDOW_FRAMES) {
+            melBuffer.add(FloatArray(MEL_BINS) { 1.0f })
+        }
 
         featureBuffer.clear()
-        repeat(FEATURE_WINDOW) { featureBuffer.add(FloatArray(EMBEDDING_DIM)) }
+        repeat(FEATURE_WINDOW) {
+            featureBuffer.add(FloatArray(EMBEDDING_DIM))
+        }
 
         predictionCount = 0
         lastDetectionTime = 0L
     }
 
-    // ------------------------------------------------------------------
-    // Audio capture
-    // ------------------------------------------------------------------
-
     private fun initAudioRecord(): Boolean {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED) return false
+        if (ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.e(TAG, "RECORD_AUDIO permission missing")
+            return false
+        }
 
         val bufferSize = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
         )
-        if (bufferSize == AudioRecord.ERROR || bufferSize == AudioRecord.ERROR_BAD_VALUE) return false
+
+        if (bufferSize <= 0) {
+            Log.e(TAG, "Invalid AudioRecord buffer size: $bufferSize")
+            return false
+        }
 
         return try {
             audioRecord = AudioRecord(
@@ -287,9 +324,18 @@ class OpenWakeWord private constructor(
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
-                bufferSize.coerceAtLeast(FRAME_SAMPLES * 4)
+                maxOf(bufferSize, FRAME_SAMPLES * 4)
             )
-            audioRecord?.state == AudioRecord.STATE_INITIALIZED
+
+            val initialized =
+                audioRecord?.state == AudioRecord.STATE_INITIALIZED
+
+            if (!initialized) {
+                Log.e(TAG, "AudioRecord state is not initialized")
+            }
+
+            initialized
+
         } catch (e: Exception) {
             Log.e(TAG, "Failed to create AudioRecord", e)
             false
@@ -297,101 +343,165 @@ class OpenWakeWord private constructor(
     }
 
     private fun releaseAudioRecord() {
-        try { audioRecord?.stop() } catch (_: Exception) {}
-        try { audioRecord?.release() } catch (_: Exception) {}
+        val recorder = audioRecord
         audioRecord = null
+
+        try {
+            if (recorder?.recordingState ==
+                AudioRecord.RECORDSTATE_RECORDING
+            ) {
+                recorder.stop()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "AudioRecord stop failed", e)
+        }
+
+        try {
+            recorder?.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "AudioRecord release failed", e)
+        }
     }
 
-    // ------------------------------------------------------------------
-    // Main processing loop
-    // ------------------------------------------------------------------
-
-    private fun audioLoop() {
-        audioRecord?.startRecording() ?: return
+    private fun audioLoop(recorder: AudioRecord) {
         val frame = ShortArray(FRAME_SAMPLES)
 
         while (isRunning) {
-            val read = audioRecord?.read(frame, 0, FRAME_SAMPLES) ?: break
+            val read = recorder.read(
+                frame,
+                0,
+                FRAME_SAMPLES,
+                AudioRecord.READ_BLOCKING
+            )
+
+            if (!isRunning) break
+
+            if (read < 0) {
+                throw IllegalStateException(
+                    "Microphone read failed: $read"
+                )
+            }
+
             if (read != FRAME_SAMPLES) continue
 
             addToRawBuffer(frame)
-            if (rawTotalWritten < FRAME_SAMPLES + MEL_CONTEXT_SAMPLES) continue
 
-            val audioSlice = getLastNSamples(FRAME_SAMPLES + MEL_CONTEXT_SAMPLES)
-            val newMelFrames = computeMelSpectrogram(audioSlice) ?: continue
+            if (rawTotalWritten <
+                FRAME_SAMPLES + MEL_CONTEXT_SAMPLES
+            ) continue
 
-            for (melFrame in newMelFrames) melBuffer.add(melFrame)
-            while (melBuffer.size > MEL_BUFFER_MAX) melBuffer.removeAt(0)
+            val audioSlice = getLastNSamples(
+                FRAME_SAMPLES + MEL_CONTEXT_SAMPLES
+            )
+
+            val newMelFrames =
+                computeMelSpectrogram(audioSlice) ?: continue
+
+            for (melFrame in newMelFrames) {
+                melBuffer.add(melFrame)
+            }
+
+            while (melBuffer.size > MEL_BUFFER_MAX) {
+                melBuffer.removeAt(0)
+            }
 
             if (melBuffer.size >= MEL_WINDOW_FRAMES) {
                 val start = melBuffer.size - MEL_WINDOW_FRAMES
-                val melWindow = ArrayList<FloatArray>(MEL_WINDOW_FRAMES)
-                for (i in start until melBuffer.size) melWindow.add(melBuffer[i])
+                val melWindow = ArrayList<FloatArray>(
+                    MEL_WINDOW_FRAMES
+                )
 
-                val embedding = computeEmbedding(melWindow) ?: continue
+                for (i in start until melBuffer.size) {
+                    melWindow.add(melBuffer[i])
+                }
+
+                val embedding =
+                    computeEmbedding(melWindow) ?: continue
+
                 featureBuffer.add(embedding)
-                while (featureBuffer.size > FEATURE_BUFFER_MAX) featureBuffer.removeAt(0)
+
+                while (featureBuffer.size > FEATURE_BUFFER_MAX) {
+                    featureBuffer.removeAt(0)
+                }
             }
 
             if (featureBuffer.size >= FEATURE_WINDOW) {
                 predictionCount++
-                if (predictionCount <= SKIP_INITIAL_PREDICTIONS) continue
+
+                if (predictionCount <= SKIP_INITIAL_PREDICTIONS) {
+                    continue
+                }
 
                 val fStart = featureBuffer.size - FEATURE_WINDOW
                 val features = ArrayList<FloatArray>(FEATURE_WINDOW)
-                for (i in fStart until featureBuffer.size) features.add(featureBuffer[i])
+
+                for (i in fStart until featureBuffer.size) {
+                    features.add(featureBuffer[i])
+                }
 
                 val score = runWakeWordModel(features)
+
                 if (score >= threshold) {
                     val now = System.currentTimeMillis()
+
                     if (now - lastDetectionTime > debounceMs) {
                         lastDetectionTime = now
-                        Log.d(TAG, "Wake word detected! score=$score")
-                        val cb = listener
-                        mainHandler.post { cb?.onDetected(score) }
+
+                        Log.i(TAG, "Wake word detected: $score")
+
+                        val callback = listener
+                        mainHandler.post {
+                            callback?.onDetected(score)
+                        }
                     }
                 }
             }
         }
     }
 
-    // ------------------------------------------------------------------
-    // Ring buffer helpers
-    // ------------------------------------------------------------------
-
     private fun addToRawBuffer(frame: ShortArray) {
         for (sample in frame) {
             rawBuffer[rawWritePos] = sample.toFloat()
             rawWritePos = (rawWritePos + 1) % rawBuffer.size
         }
+
         rawTotalWritten += frame.size
     }
 
     private fun getLastNSamples(n: Int): FloatArray {
         val result = FloatArray(n)
-        val available = minOf(n, rawBuffer.size, rawTotalWritten.toInt())
-        var readPos = (rawWritePos - available + rawBuffer.size) % rawBuffer.size
+        val available = minOf(
+            n,
+            rawBuffer.size,
+            rawTotalWritten.toInt()
+        )
+
+        var readPos =
+            (rawWritePos - available + rawBuffer.size) % rawBuffer.size
+
         for (i in 0 until available) {
             result[n - available + i] = rawBuffer[readPos]
             readPos = (readPos + 1) % rawBuffer.size
         }
+
         return result
     }
 
-    // ------------------------------------------------------------------
-    // ONNX inference
-    // ------------------------------------------------------------------
-
-    private fun computeMelSpectrogram(audio: FloatArray): List<FloatArray>? {
+    private fun computeMelSpectrogram(
+        audio: FloatArray
+    ): List<FloatArray>? {
         val env = ortEnv ?: return null
         val session = melSpecSession ?: return null
+
         return try {
             OnnxTensor.createTensor(
-                env, FloatBuffer.wrap(audio), longArrayOf(1, audio.size.toLong())
+                env,
+                FloatBuffer.wrap(audio),
+                longArrayOf(1, audio.size.toLong())
             ).use { input ->
                 session.run(mapOf("input" to input)).use { result ->
                     val output = result[0] as OnnxTensor
-                    val shape = output.info.shape // [1, 1, T, 32]
+                    val shape = output.info.shape
                     val flat = output.floatBuffer
                     val numFrames = shape[2].toInt()
                     val numBins = shape[3].toInt()
@@ -399,9 +509,12 @@ class OpenWakeWord private constructor(
                     ArrayList<FloatArray>(numFrames).also { frames ->
                         for (f in 0 until numFrames) {
                             val melFrame = FloatArray(numBins)
+
                             for (b in 0 until numBins) {
-                                melFrame[b] = flat.get(f * numBins + b) / 10.0f + 2.0f
+                                melFrame[b] =
+                                    flat.get(f * numBins + b) / 10.0f + 2.0f
                             }
+
                             frames.add(melFrame)
                         }
                     }
@@ -409,21 +522,39 @@ class OpenWakeWord private constructor(
             }
         } catch (e: Exception) {
             Log.e(TAG, "Mel spectrogram error", e)
-            null
+            throw e
         }
     }
 
-    private fun computeEmbedding(melWindow: List<FloatArray>): FloatArray? {
+    private fun computeEmbedding(
+        melWindow: List<FloatArray>
+    ): FloatArray? {
         val env = ortEnv ?: return null
         val session = embeddingSession ?: return null
+
         return try {
-            val flatData = FloatArray(MEL_WINDOW_FRAMES * MEL_BINS)
+            val flatData =
+                FloatArray(MEL_WINDOW_FRAMES * MEL_BINS)
+
             for (i in 0 until MEL_WINDOW_FRAMES) {
-                System.arraycopy(melWindow[i], 0, flatData, i * MEL_BINS, MEL_BINS)
+                System.arraycopy(
+                    melWindow[i],
+                    0,
+                    flatData,
+                    i * MEL_BINS,
+                    MEL_BINS
+                )
             }
+
             OnnxTensor.createTensor(
-                env, FloatBuffer.wrap(flatData),
-                longArrayOf(1, MEL_WINDOW_FRAMES.toLong(), MEL_BINS.toLong(), 1)
+                env,
+                FloatBuffer.wrap(flatData),
+                longArrayOf(
+                    1,
+                    MEL_WINDOW_FRAMES.toLong(),
+                    MEL_BINS.toLong(),
+                    1
+                )
             ).use { input ->
                 session.run(mapOf("input_1" to input)).use { result ->
                     val buf = (result[0] as OnnxTensor).floatBuffer
@@ -432,22 +563,39 @@ class OpenWakeWord private constructor(
             }
         } catch (e: Exception) {
             Log.e(TAG, "Embedding error", e)
-            null
+            throw e
         }
     }
 
-    private fun runWakeWordModel(features: List<FloatArray>): Float {
+    private fun runWakeWordModel(
+        features: List<FloatArray>
+    ): Float {
         val env = ortEnv ?: return 0f
         val session = wakeWordSession ?: return 0f
         val inputName = wakeWordInputName ?: return 0f
+
         return try {
-            val flatData = FloatArray(FEATURE_WINDOW * EMBEDDING_DIM)
+            val flatData =
+                FloatArray(FEATURE_WINDOW * EMBEDDING_DIM)
+
             for (i in 0 until FEATURE_WINDOW) {
-                System.arraycopy(features[i], 0, flatData, i * EMBEDDING_DIM, EMBEDDING_DIM)
+                System.arraycopy(
+                    features[i],
+                    0,
+                    flatData,
+                    i * EMBEDDING_DIM,
+                    EMBEDDING_DIM
+                )
             }
+
             OnnxTensor.createTensor(
-                env, FloatBuffer.wrap(flatData),
-                longArrayOf(1, FEATURE_WINDOW.toLong(), EMBEDDING_DIM.toLong())
+                env,
+                FloatBuffer.wrap(flatData),
+                longArrayOf(
+                    1,
+                    FEATURE_WINDOW.toLong(),
+                    EMBEDDING_DIM.toLong()
+                )
             ).use { input ->
                 session.run(mapOf(inputName to input)).use { result ->
                     (result[0] as OnnxTensor).floatBuffer.get(0)
@@ -455,7 +603,7 @@ class OpenWakeWord private constructor(
             }
         } catch (e: Exception) {
             Log.e(TAG, "Wake word model error", e)
-            0f
+            throw e
         }
     }
 }
